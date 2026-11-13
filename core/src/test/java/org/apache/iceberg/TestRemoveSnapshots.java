@@ -453,11 +453,6 @@ public class TestRemoveSnapshots extends TestBase {
     removeSnapshots(tx.table()).expireOlderThan(t3).retainLast(1).commit();
 
     // nothing is committed to the table yet, so the expired files must still exist
-    assertThat(((BaseTransaction) tx).expiredFiles())
-        .contains(
-            firstSnapshot.manifestListLocation(),
-            secondSnapshot.manifestListLocation(),
-            FILE_A.location());
     assertThat(new File(firstSnapshot.manifestListLocation())).exists();
     assertThat(new File(secondSnapshot.manifestListLocation())).exists();
     assertThat(table.snapshot(firstSnapshot.snapshotId())).isNotNull();
@@ -471,7 +466,7 @@ public class TestRemoveSnapshots extends TestBase {
   }
 
   @TestTemplate
-  public void testExpireInTransactionWithParallelDeletes() {
+  public void testExpireInTransactionUsesDeleteFunctionAndExecutorAfterCommit() {
     table.newFastAppend().appendFile(FILE_A).commit();
     table.newFastAppend().appendFile(FILE_B).commit();
     table.newRewrite().rewriteFiles(ImmutableSet.of(FILE_B), ImmutableSet.of(FILE_D)).commit();
@@ -487,34 +482,107 @@ public class TestRemoveSnapshots extends TestBase {
     }
     assertThat(expiredManifestLists).hasSize(3);
 
-    ExecutorService deleteExecutor = Executors.newFixedThreadPool(4);
-    Transaction tx = table.newTransaction();
+    Set<String> deletedFiles = ConcurrentHashMap.newKeySet();
+    Set<String> deleteThreads = ConcurrentHashMap.newKeySet();
+    AtomicInteger deleteThreadsIndex = new AtomicInteger(0);
+    ExecutorService deleteExecutor =
+        Executors.newFixedThreadPool(
+            4,
+            runnable -> {
+              Thread thread = new Thread(runnable);
+              thread.setName("remove-snapshot-" + deleteThreadsIndex.getAndIncrement());
+              thread.setDaemon(true);
+              return thread;
+            });
+
     try {
-      removeSnapshots(tx.table()).executeDeleteWith(deleteExecutor).expireOlderThan(t4).commit();
+      Transaction tx = table.newTransaction();
+      removeSnapshots(tx.table())
+          .executeDeleteWith(deleteExecutor)
+          .deleteWith(
+              file -> {
+                deleteThreads.add(Thread.currentThread().getName());
+                deletedFiles.add(file);
+              })
+          .expireOlderThan(t4)
+          .commit();
+
+      // nothing is committed to the table yet, so the delete function must not be called
+      assertThat(deletedFiles).isEmpty();
+
+      tx.commitTransaction();
     } finally {
       deleteExecutor.shutdown();
     }
 
-    // deletes ran on the caller-provided executor, all of them must be queued and none applied.
+    assertThat(table.snapshots()).hasSize(1);
     // FILE_B was replaced in an expired snapshot; FILE_A was replaced by the retained one, so
     // incremental cleanup keeps it
-    assertThat(((BaseTransaction) tx).expiredFiles())
-        .containsAll(expiredManifestLists)
-        .contains(FILE_B.location());
-    for (String manifestList : expiredManifestLists) {
-      assertThat(new File(manifestList)).exists();
-    }
-
-    tx.commitTransaction();
-
-    assertThat(table.snapshots()).hasSize(1);
-    for (String manifestList : expiredManifestLists) {
-      assertThat(new File(manifestList)).doesNotExist();
-    }
+    assertThat(deletedFiles).containsAll(expiredManifestLists).contains(FILE_B.location());
+    assertThat(deleteThreads).isNotEmpty().allMatch(name -> name.startsWith("remove-snapshot-"));
   }
 
   @TestTemplate
-  public void testExpireInTransactionRetryDropsDeletesFromEarlierAttempt() throws IOException {
+  public void testExpireTwiceInTransactionCleansUpEachSnapshotOnce() {
+    // snapshot ids are specified, which needs reachable cleanup
+    assumeThat(incrementalCleanup).isFalse();
+
+    table.newAppend().appendFile(FILE_A).commit();
+    Snapshot firstSnapshot = table.currentSnapshot();
+    table.newAppend().appendFile(FILE_B).commit();
+    Snapshot secondSnapshot = table.currentSnapshot();
+    table.newAppend().appendFile(FILE_C).commit();
+
+    Set<String> firstDeletedFiles = Sets.newHashSet();
+    Set<String> secondDeletedFiles = Sets.newHashSet();
+
+    Transaction tx = table.newTransaction();
+    removeSnapshots(tx.table())
+        .expireSnapshotId(firstSnapshot.snapshotId())
+        .deleteWith(firstDeletedFiles::add)
+        .commit();
+    removeSnapshots(tx.table())
+        .expireSnapshotId(secondSnapshot.snapshotId())
+        .deleteWith(secondDeletedFiles::add)
+        .commit();
+    tx.commitTransaction();
+
+    assertThat(table.snapshots()).hasSize(1);
+    assertThat(firstDeletedFiles).containsExactly(firstSnapshot.manifestListLocation());
+    assertThat(secondDeletedFiles).containsExactly(secondSnapshot.manifestListLocation());
+  }
+
+  @TestTemplate
+  public void testExpireInTransactionCleanupFailureDoesNotStopOtherCleanups() {
+    table.newAppend().appendFile(FILE_A).commit();
+    Snapshot firstSnapshot = table.currentSnapshot();
+    table.newAppend().appendFile(FILE_B).commit();
+    Snapshot secondSnapshot = table.currentSnapshot();
+    table.newAppend().appendFile(FILE_C).commit();
+
+    Set<String> deletedFiles = Sets.newHashSet();
+
+    Transaction tx = table.newTransaction();
+    // incremental cleanup cannot be used with a snapshot id, so the cleanup of this expire fails
+    ((RemoveSnapshots) tx.table().expireSnapshots())
+        .withIncrementalCleanup(true)
+        .expireSnapshotId(firstSnapshot.snapshotId())
+        .commit();
+    ((RemoveSnapshots) tx.table().expireSnapshots())
+        .withIncrementalCleanup(false)
+        .expireSnapshotId(secondSnapshot.snapshotId())
+        .deleteWith(deletedFiles::add)
+        .commit();
+
+    // the changes are committed, so a failed cleanup must not fail the transaction
+    tx.commitTransaction();
+
+    assertThat(table.snapshots()).hasSize(1);
+    assertThat(deletedFiles).containsExactly(secondSnapshot.manifestListLocation());
+  }
+
+  @TestTemplate
+  public void testExpireInTransactionKeepsFilesCommittedConcurrently() throws IOException {
     // expiring a staged snapshot removes a snapshot outside of main, which needs reachable cleanup
     assumeThat(incrementalCleanup).isFalse();
 
@@ -535,7 +603,7 @@ public class TestRemoveSnapshots extends TestBase {
             Iterables.filter(table.snapshots(), s -> s.snapshotId() != mainSnapshotId));
     long tAfterCommits = waitUntilAfter(stagedSnapshot.timestampMillis());
 
-    // the first attempt expires the staged snapshot and queues its data file
+    // the transaction expires the staged snapshot
     Transaction tx = table.newTransaction();
     removeSnapshots(tx.table()).expireOlderThan(tAfterCommits).commit();
 
@@ -543,7 +611,7 @@ public class TestRemoveSnapshots extends TestBase {
     table.newAppend().appendFile(FILE_C).commit();
     table.manageSnapshots().cherrypick(stagedSnapshot.snapshotId()).commit();
 
-    // the transaction is re-applied on the new base and must only delete what the retry expired
+    // the transaction is applied again on the new base and must keep what the table now uses
     tx.commitTransaction();
 
     assertThat(table.snapshot(stagedSnapshot.snapshotId())).isNull();

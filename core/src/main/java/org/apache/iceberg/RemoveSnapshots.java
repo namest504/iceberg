@@ -70,6 +70,7 @@ class RemoveSnapshots implements ExpireSnapshots {
   private final long now;
   private final long defaultMaxRefAgeMs;
   private TableMetadata base;
+  private TableMetadata applied;
   private long defaultExpireOlderThan;
   private int defaultMinNumSnapshots;
   private Consumer<String> deleteFunc = null;
@@ -80,6 +81,7 @@ class RemoveSnapshots implements ExpireSnapshots {
   private boolean cleanExpiredMetadata = false;
   private boolean cleanExpiredFiles = true;
   private CleanupLevel cleanupLevel = CleanupLevel.ALL;
+  private boolean deferCleanup = false;
 
   RemoveSnapshots(TableOperations ops) {
     this.ops = ops;
@@ -370,13 +372,14 @@ class RemoveSnapshots implements ExpireSnapshots {
             item -> {
               TableMetadata updated = internalApply();
               ops.commit(base, updated);
+              this.applied = updated;
             });
     LOG.info(
         "Committed snapshot changes and prepare to clean up files at level={}",
         cleanupLevel.name());
 
-    if (CleanupLevel.NONE != cleanupLevel && !base.snapshots().isEmpty()) {
-      cleanExpiredSnapshots();
+    if (!deferCleanup && CleanupLevel.NONE != cleanupLevel && !base.snapshots().isEmpty()) {
+      cleanExpiredSnapshots(base, ops.refresh());
     }
   }
 
@@ -385,15 +388,46 @@ class RemoveSnapshots implements ExpireSnapshots {
     return this;
   }
 
-  private void cleanExpiredSnapshots() {
-    TableMetadata current = ops.refresh();
+  /**
+   * Skips the file cleanup in {@link #commit()}. The caller must call {@link
+   * #cleanExpiredFiles(TableMetadata)} after the expiration is committed to the table.
+   */
+  void deferCleanup() {
+    this.deferCleanup = true;
+  }
 
+  /**
+   * Cleans up the files of the snapshots that this operation expired.
+   *
+   * @param committed the table metadata that was committed with the expiration
+   */
+  void cleanExpiredFiles(TableMetadata committed) {
+    if (CleanupLevel.NONE == cleanupLevel || base.snapshots().isEmpty()) {
+      return;
+    }
+
+    // snapshots that this operation kept are missing from the committed table when another
+    // operation removed them. the cleanup of those snapshots is left to that operation
+    Set<Long> removedByOthers =
+        applied.snapshots().stream()
+            .map(Snapshot::snapshotId)
+            .filter(snapshotId -> committed.snapshot(snapshotId) == null)
+            .collect(Collectors.toSet());
+    TableMetadata beforeExpiration =
+        removedByOthers.isEmpty()
+            ? base
+            : TableMetadata.buildFrom(base).removeSnapshots(removedByOthers).build();
+
+    cleanExpiredSnapshots(beforeExpiration, committed);
+  }
+
+  private void cleanExpiredSnapshots(TableMetadata beforeExpiration, TableMetadata current) {
     if (Boolean.TRUE.equals(incrementalCleanup)) {
-      validateCleanupCanBeIncremental(current);
+      validateCleanupCanBeIncremental(beforeExpiration, current);
     } else if (incrementalCleanup == null) {
       incrementalCleanup =
           !specifiedSnapshotId
-              && !hasRemovedNonMainAncestors(base, current)
+              && !hasRemovedNonMainAncestors(beforeExpiration, current)
               && !hasNonMainSnapshots(current);
     }
 
@@ -407,16 +441,17 @@ class RemoveSnapshots implements ExpireSnapshots {
             : new ReachableFileCleanup(
                 ops.io(), deleteExecutorService, planExecutorService(), deleteFunc);
 
-    cleanupStrategy.cleanFiles(base, current, cleanupLevel);
+    cleanupStrategy.cleanFiles(beforeExpiration, current, cleanupLevel);
   }
 
-  private void validateCleanupCanBeIncremental(TableMetadata current) {
+  private void validateCleanupCanBeIncremental(
+      TableMetadata beforeExpiration, TableMetadata current) {
     if (specifiedSnapshotId) {
       throw new UnsupportedOperationException(
           "Cannot clean files incrementally when snapshot IDs are specified");
     }
 
-    if (hasRemovedNonMainAncestors(base, current)) {
+    if (hasRemovedNonMainAncestors(beforeExpiration, current)) {
       throw new UnsupportedOperationException(
           "Cannot incrementally clean files when snapshots outside of main ancestry were removed");
     }

@@ -70,11 +70,6 @@ public class BaseTransaction implements Transaction {
   private final Set<String> deletedFiles =
       Sets.newHashSet(); // keep track of files deleted in the most recent commit
   private final Consumer<String> enqueueDelete = deletedFiles::add;
-  // files of the snapshots expired by the most recent attempt. the table references them until the
-  // transaction commits, so they are only deleted after a successful commit. expire delete
-  // callbacks may run on a caller-provided executor, so the set must be safe for concurrent adds
-  private final Set<String> expiredFiles = Sets.newConcurrentHashSet();
-  private final Consumer<String> enqueueExpiredFile = expiredFiles::add;
   private final TransactionType type;
   private TableMetadata base;
   private TableMetadata current;
@@ -130,9 +125,9 @@ public class BaseTransaction implements Transaction {
 
     if (update instanceof SnapshotUpdate) {
       ((SnapshotUpdate) update).deleteWith(enqueueDelete);
-    } else if (update instanceof ExpireSnapshots) {
-      // expired files must not be deleted before the transaction commits
-      ((ExpireSnapshots) update).deleteWith(enqueueExpiredFile);
+    } else if (update instanceof RemoveSnapshots) {
+      // the table references the expired files until the transaction commits, so clean up after it
+      ((RemoveSnapshots) update).deferCleanup();
     }
 
     if (update instanceof SnapshotProducer) {
@@ -301,7 +296,7 @@ public class BaseTransaction implements Transaction {
       deleteUncommittedFiles(deletedFiles);
     }
 
-    deleteExpiredFiles();
+    cleanExpiredFiles();
   }
 
   private void commitReplaceTransaction(boolean orCreate) {
@@ -356,7 +351,7 @@ public class BaseTransaction implements Transaction {
       deleteUncommittedFiles(deletedFiles);
     }
 
-    deleteExpiredFiles();
+    cleanExpiredFiles();
   }
 
   private void commitSimpleTransaction() {
@@ -424,7 +419,7 @@ public class BaseTransaction implements Transaction {
       LOG.warn("Failed to load committed metadata, skipping clean-up", e);
     }
 
-    deleteExpiredFiles();
+    cleanExpiredFiles();
   }
 
   protected void cleanUp() {
@@ -450,9 +445,22 @@ public class BaseTransaction implements Transaction {
     CatalogUtil.deleteFiles(ops.io(), paths, "uncommitted");
   }
 
-  private void deleteExpiredFiles() {
+  private void cleanExpiredFiles() {
     // the commit succeeded, so the expired snapshots are no longer referenced by the table
-    CatalogUtil.deleteFiles(ops.io(), expiredFiles, "expired");
+    TableMetadata committed = null;
+    for (PendingUpdate update : updates) {
+      if (update instanceof RemoveSnapshots) {
+        try {
+          if (committed == null) {
+            committed = ops.refresh();
+          }
+
+          ((RemoveSnapshots) update).cleanExpiredFiles(committed);
+        } catch (RuntimeException e) {
+          LOG.warn("Failed to clean up expired files, skipping clean-up", e);
+        }
+      }
+    }
   }
 
   private void applyUpdates(TableOperations underlyingOps) {
@@ -460,9 +468,6 @@ public class BaseTransaction implements Transaction {
       // use refreshed the metadata
       this.base = underlyingOps.current();
       this.current = underlyingOps.current();
-      // the updates are applied again on the new base, so drop the files that an earlier attempt
-      // expired. the snapshots may be referenced by the new base
-      expiredFiles.clear();
       for (PendingUpdate update : updates) {
         // re-commit each update in the chain to apply it and update current
         try {
@@ -766,11 +771,6 @@ public class BaseTransaction implements Transaction {
   @VisibleForTesting
   Set<String> deletedFiles() {
     return deletedFiles;
-  }
-
-  @VisibleForTesting
-  Set<String> expiredFiles() {
-    return expiredFiles;
   }
 
   /**
